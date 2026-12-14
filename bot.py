@@ -3,7 +3,7 @@ from flask import Flask
 from telebot import types
 
 TOKEN = "9082620788:AAEYwKeD4ww0Nvhbuey6IRVuVbl2pTcohSk"
-VAQT_SONIYA = 15
+VAQT_SONIYA = 30
 
 bot = telebot.TeleBot(TOKEN)
 app = Flask(__name__)
@@ -32,24 +32,75 @@ for num, q, a, b, c, d in pattern.findall(parts[0]):
 
 user_sessions = {}
 
-@bot.message_handler(commands=['start'])
-def start(message):
+def main_menu():
     markup = types.ReplyKeyboardMarkup(resize_keyboard=True)
     markup.add("🎲 Tasodifiy 25 ta test", "📚 Bo'limlar (100 tadan)")
+    return markup
+
+def pause_menu():
+    markup = types.ReplyKeyboardMarkup(resize_keyboard=True)
+    markup.add("▶️ Davom ettirish", "🛑 Testni to'xtatish")
+    return markup
+
+def stop_menu():
+    markup = types.ReplyKeyboardMarkup(resize_keyboard=True)
+    markup.add("🛑 Testni to'xtatish")
+    return markup
+
+def clear_session(chat_id):
+    old = user_sessions.pop(chat_id, None)
+    if old and old.get("timer"):
+        old["timer"].cancel()
+
+@bot.message_handler(commands=['start'])
+def start(message):
+    clear_session(message.chat.id)
     bot.send_message(
         message.chat.id,
         f"Assalomu alaykum! Bazada jami {len(all_tests)} ta test bor.\n⏱ Har bir savolga {VAQT_SONIYA} soniya vaqt beriladi.",
-        reply_markup=markup
+        reply_markup=main_menu()
     )
+
+@bot.message_handler(func=lambda m: m.text == "▶️ Davom ettirish")
+def resume_quiz(message):
+    chat_id = message.chat.id
+    session = user_sessions.get(chat_id)
+    if session and not session.get("active"):
+        session["active"] = True
+        session["missed"] = 0
+        bot.send_message(chat_id, "▶️ Test to'xtagan joyidan davom etmoqda...", reply_markup=stop_menu())
+        send_next_poll(chat_id)
+    else:
+        bot.send_message(chat_id, "Davom ettirish uchun to'xtab qolgan test yo'q.", reply_markup=main_menu())
+
+@bot.message_handler(func=lambda m: m.text == "🛑 Testni to'xtatish")
+def stop_quiz(message):
+    chat_id = message.chat.id
+    session = user_sessions.get(chat_id)
+    if session:
+        score = session["score"]
+        answered = session["idx"]
+        clear_session(chat_id)
+        bot.send_message(
+            chat_id,
+            f"🛑 Test to'xtatildi!\n📊 Natija: {answered} ta savoldan {score} tasi to'g'ri.",
+            reply_markup=main_menu()
+        )
+    else:
+        bot.send_message(chat_id, "Hozir faol test yo'q.", reply_markup=main_menu())
 
 @bot.message_handler(func=lambda m: m.text == "🎲 Tasodifiy 25 ta test")
 def random_quiz(message):
+    chat_id = message.chat.id
+    clear_session(chat_id)
     selected = random.sample(all_tests, min(25, len(all_tests)))
-    user_sessions[message.chat.id] = {"tests": selected, "idx": 0, "score": 0, "timer": None}
-    send_next_poll(message.chat.id)
+    user_sessions[chat_id] = {"tests": selected, "idx": 0, "score": 0, "timer": None, "active": True, "missed": 0}
+    bot.send_message(chat_id, f"🚀 Test boshlandi! Har bir savolga {VAQT_SONIYA} soniya vaqt.", reply_markup=stop_menu())
+    send_next_poll(chat_id)
 
 @bot.message_handler(func=lambda m: m.text == "📚 Bo'limlar (100 tadan)")
 def sections(message):
+    clear_session(message.chat.id)
     markup = types.InlineKeyboardMarkup(row_width=2)
     buttons = [types.InlineKeyboardButton(f"{i*100+1}-{(i+1)*100}", callback_data=f"sec_{i}") for i in range(10)]
     markup.add(*buttons)
@@ -57,22 +108,36 @@ def sections(message):
 
 @bot.callback_query_handler(func=lambda call: call.data.startswith("sec_"))
 def start_section(call):
+    chat_id = call.message.chat.id
+    clear_session(chat_id)
     sec = int(call.data.split("_")[1])
     selected = all_tests[sec*100 : (sec+1)*100]
-    user_sessions[call.message.chat.id] = {"tests": selected, "idx": 0, "score": 0, "timer": None}
+    user_sessions[chat_id] = {"tests": selected, "idx": 0, "score": 0, "timer": None, "active": True, "missed": 0}
     bot.answer_callback_query(call.id)
-    send_next_poll(call.message.chat.id)
+    bot.send_message(chat_id, f"🚀 {sec*100+1}-{(sec+1)*100} bo'lim boshlandi! ({VAQT_SONIYA} soniya)", reply_markup=stop_menu())
+    send_next_poll(chat_id)
 
 def on_timeout(chat_id, expected_idx):
     session = user_sessions.get(chat_id)
-    if session and session["idx"] == expected_idx:
-        bot.send_message(chat_id, "⏰ Vaqt tugadi! Keyingi savol:")
+    if session and session.get("active") and session["idx"] == expected_idx:
+        session["missed"] = session.get("missed", 0) + 1
         session["idx"] += 1
+
+        if session["missed"] >= 2 or session["idx"] >= len(session["tests"]):
+            session["active"] = False
+            bot.send_message(
+                chat_id,
+                "⏸ Testdan chiqib ketganingiz sababli avtomatik to'xtatildi.\nQayta kirganingizda davom ettirish uchun pastdagi tugmani bosing:",
+                reply_markup=pause_menu()
+            )
+            return
+
+        bot.send_message(chat_id, "⏰ Vaqt tugadi! Keyingi savol:")
         send_next_poll(chat_id)
 
 def send_next_poll(chat_id):
     session = user_sessions.get(chat_id)
-    if not session:
+    if not session or not session.get("active"):
         return
     if session.get("timer"):
         session["timer"].cancel()
@@ -81,7 +146,8 @@ def send_next_poll(chat_id):
     if idx >= len(session["tests"]):
         total = len(session["tests"])
         score = session["score"]
-        bot.send_message(chat_id, f"🏁 Test tugadi!\n✅ To'g'ri javoblar: {score} / {total}")
+        clear_session(chat_id)
+        bot.send_message(chat_id, f"🏁 Test tugadi!\n✅ To'g'ri javoblar: {score} / {total}", reply_markup=main_menu())
         return
 
     item = session["tests"][idx]
@@ -105,9 +171,10 @@ def send_next_poll(chat_id):
 def handle_poll_answer(poll_answer):
     chat_id = poll_answer.user.id
     session = user_sessions.get(chat_id)
-    if session and poll_answer.poll_id == session.get("poll_id"):
+    if session and session.get("active") and poll_answer.poll_id == session.get("poll_id"):
         if session.get("timer"):
             session["timer"].cancel()
+        session["missed"] = 0
         if poll_answer.option_ids and poll_answer.option_ids[0] == session["correct"]:
             session["score"] += 1
         session["idx"] += 1
